@@ -1,8 +1,10 @@
 """
 SCAO Scale Presets
 ===================
-Pre-tuned hyperparameter profiles tailored for model parameter scales
-from sub-1B up to 125B+.
+Starting hyperparameter profiles for model parameter scales from sub-1B
+up to 125B+.  These are extrapolations and starting points, not tuned
+recommendations: published evidence in this repository covers the 3B QLoRA
+profile only, so validate any preset against a matched AdamW run.
 """
 
 from __future__ import annotations

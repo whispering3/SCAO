@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use SCAO in research, please cite it using the metadata below."
+title: "SCAO — Sparse Curvature-Aware Optimizer"
+type: software
+authors:
+  - family-names: "Souza"
+    given-names: "Danilo"
+version: "0.2.5"
+repository-code: "https://github.com/whispering3/scao"
+license: Apache-2.0
+doi: "10.5281/zenodo.19839495"

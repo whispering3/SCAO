@@ -88,6 +88,13 @@ class SCAO(Optimizer):
         adaptive_rank (bool):
             Adjusts preconditioner k based on per-layer grad norm ratio (R5).
             Default: False.
+        normalize_factors (bool):
+            Rescale each curvature factor spectrum to unit mean eigenvalue
+            before applying S**(-1/4), making the preconditioner invariant
+            to a global rescaling of the gradients and removing the
+            layer-size coupling of the effective learning rate.  Opt-in and
+            experimental: it changes the effective step size, so ablate it
+            against the default before adopting.  Default: False.
         preconditioner_enabled (bool):
             Whether to allocate and apply the Kronecker/diagonal preconditioner
             for this parameter group. Set to False for very large embeddings or
@@ -138,6 +145,7 @@ class SCAO(Optimizer):
         factor_mode: str = "full",
         curvature_mode: str = "dense",
         curvature_rank: int | None = None,
+        normalize_factors: bool = False,
         update_rule: str = "adamw",
     ) -> None:
         if lr < 0:
@@ -206,6 +214,7 @@ class SCAO(Optimizer):
             "factor_mode": factor_mode,
             "curvature_mode": curvature_mode,
             "curvature_rank": curvature_rank,
+            "normalize_factors": normalize_factors,
             "update_rule": update_rule,
         }
         super().__init__(params, defaults)
@@ -302,6 +311,41 @@ class SCAO(Optimizer):
     # State initialisation
     # -----------------------------------------------------------------------
 
+    def _iter_params(self) -> list[tuple[int, dict, Tensor]]:
+        """All parameters with a stable index across groups.
+
+        The index is the parameter's position in ``param_groups`` order.  It
+        does not depend on which parameters have received a gradient yet,
+        unlike enumeration over ``self.state.values()`` — state is created
+        lazily on first gradient, so state order shifts when a parameter is
+        frozen or skipped for some steps.  Checkpoint keys use this index.
+        """
+        indexed: list[tuple[int, dict, Tensor]] = []
+        idx = 0
+        for group in self.param_groups:
+            for p in group["params"]:
+                indexed.append((idx, group, p))
+                idx += 1
+        return indexed
+
+    @staticmethod
+    def _make_preconditioner(p: Tensor, group: dict) -> SparsePreconditioner:
+        return SparsePreconditioner(
+            param=p,
+            epsilon_sparse=group["epsilon_sparse"],
+            k_min=group["k_min"],
+            k_max=group["k_max"],
+            rho=group["rho"],
+            max_precond_dim=group["max_precond_dim"],
+            use_newton_schulz=group["use_newton_schulz"],
+            use_int8_ema=group["use_int8_ema"],
+            factor_mode=group["factor_mode"],
+            curvature_mode=group["curvature_mode"],
+            curvature_rank=group["curvature_rank"],
+            # Groups restored from older checkpoints may not record the flag.
+            normalize_factors=group.get("normalize_factors", False),
+        )
+
     def _init_state(self, p: Tensor, group: dict) -> None:
         state = self.state[p]
         if len(state) > 0:
@@ -315,19 +359,7 @@ class SCAO(Optimizer):
         state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32,
                                                memory_format=torch.preserve_format)
         if group.get("preconditioner_enabled", True):
-            state["preconditioner"] = SparsePreconditioner(
-                param=p,
-                epsilon_sparse=group["epsilon_sparse"],
-                k_min=group["k_min"],
-                k_max=group["k_max"],
-                rho=group["rho"],
-                max_precond_dim=group["max_precond_dim"],
-                use_newton_schulz=group["use_newton_schulz"],
-                use_int8_ema=group["use_int8_ema"],
-                factor_mode=group["factor_mode"],
-                curvature_mode=group["curvature_mode"],
-                curvature_rank=group["curvature_rank"],
-            )
+            state["preconditioner"] = self._make_preconditioner(p, group)
 
     # -----------------------------------------------------------------------
     # Grad norm (feeds R1, R2, R5)
@@ -662,18 +694,29 @@ class SCAO(Optimizer):
         """
         Return serialisable state dict.  Preconditioner tensors are included,
         as well as SCAO-specific runtime state (noise level, global step,
-        warmup scheduler state, etc.) so that checkpoint round-trips are exact.
+        warmup scheduler state, lookahead slow weights, etc.) so that
+        checkpoint round-trips are exact.
+
+        Preconditioners and slow weights are keyed by the parameter's stable
+        index in ``param_groups`` order (see :meth:`_iter_params`), not by
+        state-dict order: state is created lazily on first gradient, so a
+        parameter without a gradient yet would otherwise shift every later
+        key and silently attach preconditioners to the wrong parameters.
         """
         self.synchronize_precond()
         base = super().state_dict()
-        # SparsePreconditioner state is not handled by the base class
+        indexed = self._iter_params()
+        # SparsePreconditioner state is not handled by the base class.
         base["_scao_precond"] = {
-            idx: state["preconditioner"].state_dict()
-            for idx, state in enumerate(self.state.values())
-            if "preconditioner" in state
+            idx: self.state[p]["preconditioner"].state_dict()
+            for idx, _group, p in indexed
+            if "preconditioner" in self.state[p]
         }
+        base["_scao_precond_version"] = 2
         # Save SCAO-specific runtime state so load_state_dict restores a
-        # numerically identical optimizer (prevents checkpoint round-trip mismatches).
+        # numerically identical optimizer (prevents checkpoint round-trip
+        # mismatches).  Slow weights are cloned snapshots, keyed by the same
+        # stable parameter index.
         base["_scao_runtime"] = {
             "global_step":      self._global_step,
             "noise_std":        self._noise_std,
@@ -681,14 +724,23 @@ class SCAO(Optimizer):
             "warmup_prev_norm": self._warmup_scheduler._prev_norm,
             "warmup_stable_count": self._warmup_scheduler._stable_count,
             "warmup_early_exit_step": self._warmup_scheduler._early_exit_step,
+            "slow_weights": {
+                idx: self._slow_weights[id(p)].detach().clone()
+                for idx, _group, p in indexed
+                if id(p) in self._slow_weights
+            },
         }
         return base
 
     def load_state_dict(self, state_dict: dict) -> None:
         # Work on a shallow copy to avoid mutating the caller's dictionary.
         state_dict = dict(state_dict)
-        extra_precond  = state_dict.pop("_scao_precond",  {})
-        runtime        = state_dict.pop("_scao_runtime",  {})
+        extra_precond = {
+            int(idx): value
+            for idx, value in state_dict.pop("_scao_precond", {}).items()
+        }
+        precond_version = state_dict.pop("_scao_precond_version", 1)
+        runtime = state_dict.pop("_scao_runtime", {})
         super().load_state_dict(state_dict)
         for group in self.param_groups:
             # Older checkpoints did not record the update rule. Load them on
@@ -696,9 +748,55 @@ class SCAO(Optimizer):
             group["update_rule"] = "adamw"
             group.setdefault("curvature_mode", "dense")
             group.setdefault("curvature_rank", None)
-        for idx, state in enumerate(self.state.values()):
-            if idx in extra_precond and "preconditioner" in state:
-                state["preconditioner"].load_state_dict(extra_precond[idx])
+            group.setdefault("normalize_factors", False)
+
+        indexed = self._iter_params()
+        if precond_version >= 2:
+            targets = [
+                (group, p, extra_precond[idx])
+                for idx, group, p in indexed
+                if idx in extra_precond
+            ]
+        else:
+            # Legacy checkpoints keyed preconditioners by position in the
+            # saved state dict.  After super().load_state_dict(), self.state
+            # preserves that order, so map each legacy position back to its
+            # parameter before restoring.
+            param_by_state_id = {id(state): p for p, state in self.state.items()}
+            group_by_param_id = {id(p): group for _idx, group, p in indexed}
+            targets = []
+            for pos, state in enumerate(list(self.state.values())):
+                if pos not in extra_precond:
+                    continue
+                param = param_by_state_id.get(id(state))
+                if param is not None:
+                    targets.append(
+                        (group_by_param_id[id(param)], param, extra_precond[pos])
+                    )
+
+        for group, p, precond_state in targets:
+            state = self.state[p]
+            if "preconditioner" not in state:
+                # Loading into a fresh optimizer (before its first step) or a
+                # checkpoint whose base state was stripped must not lose the
+                # preconditioner: recreate it from the group configuration
+                # and restore the saved tensors into it.  Moment buffers are
+                # initialised too so training can continue immediately.
+                state.setdefault("step", 0)
+                state.setdefault("scao_step", 0)
+                state.setdefault(
+                    "exp_avg",
+                    torch.zeros_like(p, dtype=torch.float32,
+                                     memory_format=torch.preserve_format),
+                )
+                state.setdefault(
+                    "exp_avg_sq",
+                    torch.zeros_like(p, dtype=torch.float32,
+                                     memory_format=torch.preserve_format),
+                )
+                state["preconditioner"] = self._make_preconditioner(p, group)
+            state["preconditioner"].load_state_dict(precond_state)
+
         # Restore runtime state if available (checkpoints from older versions
         # will simply keep the defaults set in __init__).
         if runtime:
@@ -709,16 +807,26 @@ class SCAO(Optimizer):
             ws._prev_norm           = float(runtime.get("warmup_prev_norm",       ws._prev_norm))
             ws._stable_count        = int(runtime.get("warmup_stable_count",       ws._stable_count))
             ws._early_exit_step     = runtime.get("warmup_early_exit_step",        ws._early_exit_step)
+            slow_weights = runtime.get("slow_weights") or {}
+            if slow_weights:
+                self._slow_weights = {
+                    id(p): slow_weights[idx].detach().clone().to(
+                        device=p.device, dtype=p.dtype
+                    )
+                    for idx, _group, p in indexed
+                    if idx in slow_weights
+                }
 
     # -----------------------------------------------------------------------
     # Diagnostics
     # -----------------------------------------------------------------------
 
     def current_ranks(self) -> dict[int, int]:
+        """Preconditioner rank by stable parameter index (see _iter_params)."""
         return {
-            idx: state["preconditioner"].k
-            for idx, state in enumerate(self.state.values())
-            if "preconditioner" in state
+            idx: self.state[p]["preconditioner"].k
+            for idx, _group, p in self._iter_params()
+            if "preconditioner" in self.state[p]
         }
 
     def precond_stats(self) -> dict[str, object]:

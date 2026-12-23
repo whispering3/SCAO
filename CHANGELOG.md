@@ -5,6 +5,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [Unreleased]
+
+### Added
+- **`normalize_factors` (experimental, default off)**: rescales each debiased
+  curvature spectrum to unit mean eigenvalue before `S**(-1/4)`, making the
+  preconditioner invariant to a global gradient rescaling and removing the
+  layer-size coupling of the effective learning rate. It changes the
+  effective step size and has no published benchmark yet; ablate before use.
+- **`CITATION.cff` and `NOTICE`**: machine-readable citation metadata with
+  the existing Zenodo DOI, and the copyright notice moved out of `LICENSE`.
+
+### Fixed
+- **Curvature EMA bias correction**: the dense EMAs start at `1e-4 * I`, but
+  the debias divided by `(1 - rho**t)` as if they started at zero, amplifying
+  the identity prior ~1000x at the first update (`rho=0.999`) so it dominated
+  the spectrum. The decayed prior is now subtracted before debiasing, so the
+  first update reflects the first observed curvature; an explicit damping
+  floor caps `S**(-1/4)` in unobserved directions. This changes early
+  preconditioner behaviour versus 0.2.5 and should be re-benchmarked.
+- **Checkpoint robustness**: preconditioners and lookahead slow weights are
+  keyed by stable parameter index instead of state-dict order, so a parameter
+  without a gradient no longer shifts later keys; loading into a fresh
+  optimizer recreates missing preconditioners instead of dropping them;
+  preconditioner tensors are cloned snapshots; the diagonal bias factor is
+  saved and restored. Legacy checkpoints still load.
+- **License detection**: `LICENSE` is now the canonical Apache-2.0 text
+  (appendix intact), so GitHub/SPDX tooling detects Apache-2.0 instead of
+  `NOASSERTION`.
+
 ## [0.2.5] — 2026-11-13
 
 ### Fixed

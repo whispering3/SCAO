@@ -335,6 +335,7 @@ For a multi-scale H100 evidence set and paired-report procedure, follow
 | `max_precond_dim` | `2048` | Maximum dimension of each curvature block. Lower it for tighter memory/latency budgets. |
 | `use_int8_ema` | `False` | Stores EMA factors as int8 with scale metadata. |
 | `factor_mode` | `"full"` | `"wide"` tracks only the wide side of a rectangular matrix. |
+| `normalize_factors` | `False` | Experimental: rescale each factor spectrum to unit mean eigenvalue (see below). |
 | `tau` | `1.0` | Natural-gradient norm cap; set `None` to disable. |
 | `sparsity` | `0.0` | Fraction of low-magnitude entries filtered. |
 | `noise_std_init` | `0.0` | Absolute gradient-noise standard deviation. |
@@ -344,7 +345,40 @@ For a multi-scale H100 evidence set and paired-report procedure, follow
 
 Scale presets are available as `scao_sub1b`, `scao_1b`, `scao_3b`,
 `scao_3b_low_memory`, `scao_7b`, `scao_40b`, and `scao_125b`. Treat them as
-starting configurations, not tuned recommendations for every workload.
+starting configurations, not tuned recommendations for every workload. In
+particular, the 40B/125B profiles are extrapolations of the smaller-scale
+settings; no benchmark at those scales is published in this repository.
+
+### Core vs. experimental hyperparameters
+
+The constructor exposes many controls because SCAO is also a research
+instrument. For a first production comparison, change only the **core** set
+and keep everything else at its default:
+
+- **Core:** `lr`, `betas`, `weight_decay`, `warmup_steps`, `blend_steps`,
+  `min_precond_updates`, `precond_freq`, `k_min`, `k_max`, `rho`,
+  `max_precond_dim`, `factor_mode`, `use_int8_ema`, `tau`,
+  `preconditioner_enabled`. These define the published algorithm and its
+  memory/latency trade-offs.
+- **Experimental / ablation-only:** `normalize_factors`,
+  `curvature_mode="low_rank"`, `sparsity` and `dynamic_sparsity`,
+  `noise_std_init` / `noise_relative`, `lars_coeff`, `lookahead_k`,
+  `adaptive_warmup`, `lazy_precond`, `use_gsnr_clip`, `adaptive_rank`,
+  `epsilon_sparse`, `beta3`. Each changes the update dynamics and needs a
+  matched ablation on the target workload before adoption; none is required
+  to reproduce the reference result above.
+
+`normalize_factors=True` rescales each debiased curvature spectrum to unit
+mean eigenvalue before applying `S**(-1/4)`. By default the spectrum keeps
+its raw scale, so `S**(-1/4)` depends on the gradient magnitude and the
+layer size, coupling the effective per-layer learning rate to both. With
+normalisation, multiplying every gradient by a constant leaves the
+preconditioner unchanged (except where the absolute damping floor
+dominates, i.e. directions with almost no observed curvature), and the
+correction is purely relative across directions. That also changes the
+effective step size, so it is **not** a drop-in improvement: compare it
+against the default and AdamW at matched learning rates and seeds before
+using it. No benchmark of the normalised variant is published yet.
 
 ## Diagnostics
 
@@ -394,11 +428,13 @@ scripts/             utilities and notebook-oriented helpers
 ## Citation
 
 If you use SCAO in research, cite the repository release and the associated
-Zenodo record: <https://doi.org/10.5281/zenodo.19839495>.
+Zenodo record: <https://doi.org/10.5281/zenodo.19839495>. Machine-readable
+metadata is in [CITATION.cff](CITATION.cff), which also enables GitHub's
+"Cite this repository" button.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## Support and security
 

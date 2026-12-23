@@ -26,6 +26,9 @@ class SCAOConfig:
     tau: float | None = 1.0
     use_int8_ema: bool = False
     factor_mode: str = "full"
+    # Experimental, opt-in: unit-mean-eigenvalue factor spectra.  See the
+    # SCAO constructor documentation; ablate before adopting.
+    normalize_factors: bool = False
     async_precond: bool = True
 
     @classmethod
