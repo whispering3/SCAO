@@ -77,6 +77,13 @@ from .utils import (
 # bfloat16/float16 are NOT supported by torch.linalg.eigh on CPU.
 _PRECOND_DTYPE = torch.float32
 
+# Dense curvature EMAs start at _EMA_INIT_EPS * I.  That identity is a prior /
+# damping term, not observed curvature, so _update_eigenfactors subtracts its
+# decayed contribution before bias correction (see there).  The same value is
+# the explicit damping floor added to the debiased spectrum, which caps
+# S**(-1/4) at 10 for directions with no observed curvature.
+_EMA_INIT_EPS = 1e-4
+
 
 class SparsePreconditioner:
     """
@@ -116,6 +123,7 @@ class SparsePreconditioner:
         factor_mode: str = "full",
         curvature_mode: str = "dense",
         curvature_rank: int | None = None,
+        normalize_factors: bool = False,
     ) -> None:
         shape = param.shape
         device = param.device
@@ -151,6 +159,15 @@ class SparsePreconditioner:
             raise ValueError(f"curvature_rank must be positive, got {curvature_rank}")
         self.factor_mode = factor_mode
         self.curvature_mode = curvature_mode
+        # Opt-in (default off, preserving published behaviour): rescale each
+        # debiased factor spectrum to unit mean eigenvalue before applying
+        # S**(-1/4).  Without it, S**(-1/4) depends on the raw gradient
+        # magnitude and layer size, coupling the effective per-layer learning
+        # rate to both.  With it, multiplying every gradient by a constant
+        # leaves the preconditioner unchanged (up to the damping floor), so
+        # the correction is purely relative across directions.  This changes
+        # the effective step size and must be ablated before adoption.
+        self.normalize_factors = normalize_factors
         # ``wide`` is intended for rectangular LoRA adapters. For a square
         # matrix there is no rank-r side to omit, so retain the full factor.
         self._tracks_left = factor_mode == "full" or m >= n
@@ -232,6 +249,7 @@ class SparsePreconditioner:
                     factor_mode=factor_mode,
                     curvature_mode=curvature_mode,
                     curvature_rank=curvature_rank,
+                    normalize_factors=normalize_factors,
                 )
                 self._blocks.append(blk)
             # _k tracks the average rank across blocks.
@@ -249,14 +267,17 @@ class SparsePreconditioner:
             # bfloat16 or float16 on CPU (and is numerically unstable at
             # reduced precision on GPU).
             #
-            # Fix 1 — initialize L/R as scaled identity, NOT zeros.
-            # A zero init means the EMA accumulates for T_precond steps with
-            # L ≈ 0, so when the preconditioner first fires the matrix is
-            # rank-1 and ill-conditioned, causing a hard divergence at step
-            # T_precond.  Initializing with eps * I gives a well-conditioned
-            # starting point: eigenvalues begin near 1e-4, S^{-1/4} ≈ 10,
-            # which is safely handled by the adaptive-eps regularization.
-            _eye_eps = 1e-4
+            # Initialize L/R as scaled identity, NOT zeros, so the stored EMA
+            # is always well conditioned.  This identity is a prior, not
+            # observed curvature: _update_eigenfactors subtracts its decayed
+            # contribution rho**t * eps * I before dividing by (1 - rho**t).
+            # (Previously the debias treated the EMA as zero-initialised, so
+            # at the first update with rho=0.999 the prior was amplified
+            # ~1000x to ~0.1 * I and dominated the spectrum.)  An explicit
+            # damping floor of the same magnitude is added back to the
+            # debiased spectrum there, capping S^{-1/4} at ~10 in directions
+            # with no observed curvature.
+            _eye_eps = _EMA_INIT_EPS
             if curvature_mode == "low_rank":
                 # Low-rank covariance sketch B where B @ B.T approximates the
                 # EMA. It is intentionally float32: the sketch is already far
@@ -450,11 +471,13 @@ class SparsePreconditioner:
             if self._tracks_right:
                 self.R_ema.mul_(self.rho).add_(alpha * (g2d_f32.T @ g2d_f32))
 
-        # EMA bias correction: the EMA starts at 0 so early estimates are
-        # (1-rho^t) * true_value instead of true_value. Divide by (1-rho^t)
-        # to debias — same trick as Adam's bias correction for exp_avg_sq.
-        # Without this, S_l eigenvalues are ~0 for the first ~1/(1-rho) steps,
-        # making S_l^{-1/4} blow up and the preconditioned gradient useless.
+        # EMA bias correction.  The dense EMAs start at _EMA_INIT_EPS * I
+        # (a prior, not observed curvature) and the low-rank sketches start
+        # at zero, so after t updates
+        #     EMA_t = rho**t * init + (1 - rho**t) * weighted_mean(curvature).
+        # _update_eigenfactors subtracts the decayed prior before dividing
+        # by (1 - rho**t), recovering the weighted mean from the first
+        # update onward — the same principle as Adam's bias correction.
         bias_factor = 1.0 - self.rho ** self.precond_step
         self._update_eigenfactors(bias_factor, low_rank_left, low_rank_right)
 
@@ -508,27 +531,57 @@ class SparsePreconditioner:
         because U/S tensors are being replaced in full — no truncation needed.
         """
         eps = 1e-8
+
+        def finalize_spectrum(spectrum: Tensor, dim: int) -> Tensor:
+            """Apply the damping floor already added by the caller and,
+            optionally, rescale to unit mean eigenvalue.
+
+            ``spectrum`` holds every eigenvalue of the factor (dense path)
+            or the retained sketch eigenvalues (low-rank path, where the
+            mean over ``dim`` is therefore an approximation).  Dividing by
+            the mean eigenvalue makes S**(-1/4) invariant to a global
+            rescaling of the gradients and removes the layer-size coupling,
+            at the cost of changing the effective step size — hence opt-in.
+            """
+            spectrum = spectrum.clamp(min=0.0)
+            if self.normalize_factors:
+                mean_eigenvalue = (spectrum.sum() / dim).clamp_min(eps)
+                spectrum = spectrum / mean_eigenvalue
+            return spectrum
+
         def eig_factor(ema: Tensor, dim: int) -> tuple[Tensor, Tensor]:
-            debiased = ema / max(bias_factor, eps)
-            # Keep this scalar as a device tensor.  Calling ``.item()`` here
-            # synchronizes the CUDA stream and defeats async curvature updates.
-            regularizer = (debiased.trace() * (1e-4 / dim)).clamp_min(eps)
-            matrix = debiased.clone()
-            matrix.diagonal().add_(regularizer)
+            # Subtract the decayed identity prior before debiasing:
+            #   EMA_t = rho**t * eps * I + (1 - rho**t) * mean_curvature
+            #   mean_curvature = (EMA_t - rho**t * eps * I) / (1 - rho**t)
+            # with rho**t = 1 - bias_factor.  At t=1 this returns exactly
+            # the first observed GG^T / G^T G instead of ~0.1 * I plus a
+            # 1000x-amplified gradient term.
+            debiased = ema.clone()
+            debiased.diagonal().sub_((1.0 - bias_factor) * _EMA_INIT_EPS)
+            debiased = debiased / max(bias_factor, eps)
+            # Explicit damping: proportional to the mean eigenvalue, with an
+            # absolute floor so unobserved directions keep S >= _EMA_INIT_EPS
+            # (S**(-1/4) <= 10) instead of diverging.  Keep this scalar as a
+            # device tensor; ``.item()`` would synchronize the CUDA stream
+            # and defeat async curvature updates.
+            regularizer = (debiased.trace() * (1e-4 / dim)).clamp_min(_EMA_INIT_EPS)
+            debiased.diagonal().add_(regularizer)
             try:
-                spectrum, vectors = torch.linalg.eigh(matrix)
+                spectrum, vectors = torch.linalg.eigh(debiased)
             except torch.linalg.LinAlgError:
-                matrix.diagonal().add_(eps)
-                spectrum, vectors = torch.linalg.eigh(matrix)
-            return spectrum.flip(0).clamp(min=0.0), vectors.flip(1)
+                debiased.diagonal().add_(eps)
+                spectrum, vectors = torch.linalg.eigh(debiased)
+            return finalize_spectrum(spectrum.flip(0), dim), vectors.flip(1)
 
         def sketch_factor(
             factor: tuple[Tensor, Tensor], dim: int
         ) -> tuple[Tensor, Tensor]:
+            # Sketches start at zero, so plain debiasing is already correct;
+            # there is no identity prior to subtract.
             spectrum, vectors = factor
             spectrum = spectrum / max(bias_factor, eps)
-            regularizer = (spectrum.sum() * (1e-4 / dim)).clamp_min(eps)
-            return spectrum.add(regularizer), vectors
+            regularizer = (spectrum.sum() * (1e-4 / dim)).clamp_min(_EMA_INIT_EPS)
+            return finalize_spectrum(spectrum.add(regularizer), dim), vectors
 
         # Preserve CPU RNG state so preconditioner updates do not perturb
         # the data-loading shuffle order — important for fair comparisons.
@@ -722,6 +775,11 @@ class SparsePreconditioner:
     # ------------------------------------------------------------------
 
     def state_dict(self) -> dict:
+        # Tensors are cloned: a checkpoint must be a snapshot, not a view
+        # that keeps changing as training continues.
+        def clone(tensor: Tensor) -> Tensor:
+            return tensor.detach().clone()
+
         d: dict = {
             "precond_step": self.precond_step,
             "k": self._k,  # use _k directly to avoid setter side-effects
@@ -730,33 +788,35 @@ class SparsePreconditioner:
             "factor_mode": self.factor_mode,
             "curvature_mode": self.curvature_mode,
             "curvature_rank": self.curvature_rank,
+            "normalize_factors": self.normalize_factors,
         }
         if self.use_block_diagonal:
             d["blocks"] = [blk.state_dict() for blk in self._blocks]
         elif self.use_kronecker:
             if self.curvature_mode == "low_rank":
                 if self._tracks_left:
-                    d["L_sketch"] = self.L_sketch
+                    d["L_sketch"] = clone(self.L_sketch)
                 if self._tracks_right:
-                    d["R_sketch"] = self.R_sketch
+                    d["R_sketch"] = clone(self.R_sketch)
             elif self.use_int8_ema:
                 if self._tracks_left:
-                    d.update({"L_ema_q": self.L_ema_q, "L_ema_scale": self.L_ema_scale})
+                    d.update({"L_ema_q": clone(self.L_ema_q), "L_ema_scale": self.L_ema_scale})
                 if self._tracks_right:
-                    d.update({"R_ema_q": self.R_ema_q, "R_ema_scale": self.R_ema_scale})
+                    d.update({"R_ema_q": clone(self.R_ema_q), "R_ema_scale": self.R_ema_scale})
             else:
                 if self._tracks_left:
-                    d["L_ema"] = self.L_ema
+                    d["L_ema"] = clone(self.L_ema)
                 if self._tracks_right:
-                    d["R_ema"] = self.R_ema
+                    d["R_ema"] = clone(self.R_ema)
             d.update({
-                "U_l": self.U_l,
-                "S_l": self.S_l,
-                "U_r": self.U_r,
-                "S_r": self.S_r,
+                "U_l": clone(self.U_l),
+                "S_l": clone(self.S_l),
+                "U_r": clone(self.U_r),
+                "S_r": clone(self.S_r),
             })
         else:
-            d["diag_ema"] = self.diag_ema
+            d["diag_ema"] = clone(self.diag_ema)
+            d["diag_bias_factor"] = self._diag_bias_factor
         return d
 
     def memory_bytes(self) -> int:
@@ -808,6 +868,14 @@ class SparsePreconditioner:
                 "Cannot load curvature_mode="
                 f"{state_curvature_mode!r} into curvature_mode={self.curvature_mode!r}"
             )
+        # Checkpoints written before normalize_factors existed used the
+        # unnormalised spectrum, which is the current default.
+        state_normalize = state.get("normalize_factors", False)
+        if state_normalize != self.normalize_factors:
+            raise ValueError(
+                "Cannot load normalize_factors="
+                f"{state_normalize!r} into normalize_factors={self.normalize_factors!r}"
+            )
         self.precond_step = state["precond_step"]
         # Assign _k directly to avoid the setter's truncation logic during load;
         # eigenfactors are restored to exactly the saved shape below.
@@ -818,19 +886,19 @@ class SparsePreconditioner:
         elif self.use_kronecker:
             if self.curvature_mode == "low_rank":
                 if self._tracks_left:
-                    self.L_sketch = state["L_sketch"].to(
+                    self.L_sketch = state["L_sketch"].detach().clone().to(
                         device=self.device, dtype=_PRECOND_DTYPE
                     )
                 if self._tracks_right:
-                    self.R_sketch = state["R_sketch"].to(
+                    self.R_sketch = state["R_sketch"].detach().clone().to(
                         device=self.device, dtype=_PRECOND_DTYPE
                     )
             elif self.use_int8_ema:
                 if self._tracks_left:
-                    self.L_ema_q = state["L_ema_q"].to(device=self.device, dtype=torch.int8)
+                    self.L_ema_q = state["L_ema_q"].detach().clone().to(device=self.device, dtype=torch.int8)
                     self.L_ema_scale = float(state["L_ema_scale"])
                 if self._tracks_right:
-                    self.R_ema_q = state["R_ema_q"].to(device=self.device, dtype=torch.int8)
+                    self.R_ema_q = state["R_ema_q"].detach().clone().to(device=self.device, dtype=torch.int8)
                     self.R_ema_scale = float(state["R_ema_scale"])
             else:
                 if self._tracks_left:
@@ -838,13 +906,21 @@ class SparsePreconditioner:
                 if self._tracks_right:
                     self.R_ema.copy_(state["R_ema"])
             # Eigenfactors are always stored in _PRECOND_DTYPE (float32)
-            self.U_l = state["U_l"].to(device=self.device, dtype=_PRECOND_DTYPE)
-            self.S_l = state["S_l"].to(device=self.device, dtype=_PRECOND_DTYPE)
-            self.U_r = state["U_r"].to(device=self.device, dtype=_PRECOND_DTYPE)
-            self.S_r = state["S_r"].to(device=self.device, dtype=_PRECOND_DTYPE)
+            self.U_l = state["U_l"].detach().clone().to(device=self.device, dtype=_PRECOND_DTYPE)
+            self.S_l = state["S_l"].detach().clone().to(device=self.device, dtype=_PRECOND_DTYPE)
+            self.U_r = state["U_r"].detach().clone().to(device=self.device, dtype=_PRECOND_DTYPE)
+            self.S_r = state["S_r"].detach().clone().to(device=self.device, dtype=_PRECOND_DTYPE)
             self._refresh_inverse_spectrum_cache()
         else:
             self.diag_ema.copy_(state["diag_ema"])
+            # Older checkpoints did not record the diagonal bias factor;
+            # recompute it from the step count in that case.
+            self._diag_bias_factor = float(
+                state.get(
+                    "diag_bias_factor",
+                    max(1.0 - self.rho ** self.precond_step, 1e-8),
+                )
+            )
 
 
 def _broadcast_precond(
