@@ -5,7 +5,7 @@ type: software
 authors:
   - family-names: "Souza"
     given-names: "Danilo"
-version: "0.2.5"
+version: "0.3.0"
 repository-code: "https://github.com/whispering3/scao"
 license: Apache-2.0
 doi: "10.5281/zenodo.19839495"
