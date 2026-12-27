@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [Unreleased]
+## [0.3.0] — 2026-12-26
 
 ### Added
 - **`normalize_factors` (experimental, default off)**: rescales each debiased
@@ -22,8 +22,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the identity prior ~1000x at the first update (`rho=0.999`) so it dominated
   the spectrum. The decayed prior is now subtracted before debiasing, so the
   first update reflects the first observed curvature; an explicit damping
-  floor caps `S**(-1/4)` in unobserved directions. This changes early
-  preconditioner behaviour versus 0.2.5 and should be re-benchmarked.
+  floor caps `S**(-1/4)` in unobserved directions. **Behaviour change:**
+  this changes early preconditioner behaviour versus 0.2.5, so existing
+  benchmark numbers do not carry over automatically; re-benchmark against a
+  matched AdamW baseline before making performance claims with 0.3.0.
 - **Checkpoint robustness**: preconditioners and lookahead slow weights are
   keyed by stable parameter index instead of state-dict order, so a parameter
   without a gradient no longer shifts later keys; loading into a fresh
